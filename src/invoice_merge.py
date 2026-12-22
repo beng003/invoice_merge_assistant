@@ -49,7 +49,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-__version__ = "1.2.6"
+__version__ = "1.3.0"
 
 # --------------------------------------------------------------------------
 # 依赖
@@ -193,10 +193,13 @@ VERIFY_HINTS = ("行程校验", "校验单")
 
 # 拼版（band 排版）策略：把小材料各占纸张的一条横向区域，多张合排到一张纸上。
 # 取值 = (最少条带, 最多条带, 允许旋转)。
-# 酒店发票与机票 / 火车票固定两张一页；其他材料三张一页，且竖版单据转 90°
-# 横躺进带子里成像更大 —— 同样一份 A4 竖版单据，横过来比硬塞着不转大约一成半。
+# 酒店发票不再拿两张不同票凑一页：每张发票独占一页，同一页上下放两份相同的票
+# （贴票时常要一式两份）。机票 / 火车票仍固定两张不同票据一页；其他材料三张一页，
+# 且竖版单据转 90° 横躺进带子里成像更大 —— 同样一份 A4 竖版单据，横过来比硬塞着
+# 不转大约一成半。
+HOTEL_COPIES_ON_PAGE = 2
 BAND_POLICIES: Dict[str, Tuple[int, int, bool]] = {
-    CATEGORY_HOTEL: (2, 2, False),
+    CATEGORY_HOTEL: (HOTEL_COPIES_ON_PAGE, HOTEL_COPIES_ON_PAGE, False),
     CATEGORY_TRAVEL: (2, 2, False),
     CATEGORY_OTHER: (1, 3, True),
 }
@@ -360,7 +363,7 @@ class Options:
     output: Optional[Path] = None
     write_report: bool = True
     organize: bool = True               # 按报销业务顺序整理材料
-    band_merge: bool = True             # 拼版：酒店 / 机票两张一纸，其他材料三张一转一纸
+    band_merge: bool = True             # 拼版：酒店每张一页同页双份；机票两张一纸，其他材料三张一转一纸
     scan_output: bool = True            # 输出为扫描件：整页转图片，不留文字层
     scan_dpi: int = 300                 # 扫描件分辨率，300 对应 A4 上 2480x3508
     auto_print: bool = False            # 合并完成后直接送打印
@@ -887,6 +890,35 @@ def _open_source(path: Path):
         pdf.close()
         raise PdfEmptyError("图片转换后没有页面")
     return pdf
+
+
+def _page_has_marks(doc, page_no: int) -> bool:
+    """该页是否带批注或表单字段（电子签名通常是签名域 Widget，不在页面内容流里）。"""
+    try:
+        page = doc[page_no]
+        return page.first_annot is not None or page.first_widget is not None
+    except Exception:
+        return False
+
+
+def _flatten_marks(doc) -> None:
+    """把批注与表单字段烘焙成页面永久内容，保住手写签名 / 电子签章。
+
+    show_pdf_page 只绘制页面内容流，不携带批注和 Widget。电子签名的签名外观
+    通常挂在 /Widget（/FT /Sig）的 /AP 里，直接置入会整个消失 —— 实测
+    「王新龙-出差申请补办情况说明」里的两处签名就是这样丢的。insert_pdf 虽然
+    会复制批注，但随后一旦走 show_pdf_page 重绘就没了。所以在临时单页文档里
+    先 bake 成普通页面内容，后续取内容框、置入、旋转、栅格化都会带着签名。
+    """
+    try:
+        has_marks = any(
+            (p.first_annot is not None or p.first_widget is not None) for p in doc
+        )
+    except Exception:
+        has_marks = False
+    if not has_marks:
+        return
+    doc.bake(annots=True, widgets=True)
 
 
 def _ink_box(page, dpi: int) -> Optional[fitz.Rect]:
@@ -1425,6 +1457,10 @@ def build_units(plan: Sequence[Tuple["SourceInfo", PageInfo]],
 
     同类材料就近凑满一张纸，不同类不混排 —— 酒店票和登机凭证对转不转的诉求
     不一样，混在一页上裁出来的尺寸就乱了。差旅费报销单、封面各占一页。
+
+    酒店发票是例外：每张发票独占一页，同页上下放两份相同的发票（见
+    HOTEL_COPIES_ON_PAGE），不再拿两张不同发票凑成一页；每页仍画裁切虚线，
+    对半裁开后就是两张完整的票。
     """
     units: List[Tuple[List[Tuple["SourceInfo", PageInfo]], int, bool]] = []
     buf: List[Tuple["SourceInfo", PageInfo]] = []
@@ -1455,6 +1491,13 @@ def build_units(plan: Sequence[Tuple["SourceInfo", PageInfo]],
         if pol is None:
             flush()
             units.append(([item], 1, False))
+            continue
+        if si.category == CATEGORY_HOTEL:
+            # 酒店发票：一张票一页、同页放两份相同的（上下各一条带）。
+            # 不与相邻发票凑对，也不跨页拆票。
+            flush()
+            copies = max(HOTEL_COPIES_ON_PAGE, pol[0])
+            units.append(([item] * copies, copies, False))
             continue
         if buf_cat != si.category or len(buf) >= pol[1]:
             flush()
@@ -1558,6 +1601,7 @@ def _write_band_unit(
             doc = _open_cached(doc_cache, si.path)
             tmp = fitz.open()
             tmp.insert_pdf(doc, from_page=pi.page_no, to_page=pi.page_no)
+            _flatten_marks(tmp)              # 签名等批注先并入内容，再量尺寸
             tp = tmp[0]
             if pi.new_crop:
                 tp.set_cropbox(fitz.Rect(*pi.new_crop))
@@ -1571,8 +1615,9 @@ def _write_band_unit(
             _rot, scale = _place_content(newpage, tmps[idx], tmps[idx][0],
                                          rects[idx], allow_rotate)
             if scale < 1.0 - 1e-6:
-                pi.warnings.append(
-                    "内容放不下这条带子，已缩小到约 %d%%" % round(scale * 100))
+                msg = "内容放不下这条带子，已缩小到约 %d%%" % round(scale * 100)
+                if msg not in pi.warnings:      # 同页双份的同一张票只告警一次
+                    pi.warnings.append(msg)
     finally:
         for tmp in tmps:
             tmp.close()
@@ -1671,12 +1716,22 @@ def merge_pdfs(
         banded = [u for u, bands, _r in units if bands > 1]
         if banded:
             counts: Dict[str, int] = {}
+            seen_pages = set()
             for u in banded:
-                for s, _p in u:
+                for s, p in u:
+                    key = (id(s), p.page_no)   # 同页双份只算一张源材料
+                    if key in seen_pages:
+                        continue
+                    seen_pages.add(key)
                     counts[s.category] = counts.get(s.category, 0) + 1
+            parts = []
+            for c, n in counts.items():
+                if c == CATEGORY_HOTEL:
+                    parts.append("%s %d 张（每张同页双份）" % (CATEGORY_LABELS[c], n))
+                else:
+                    parts.append("%s %d 页" % (CATEGORY_LABELS[c], n))
             say("拼版（带间已画裁切虚线）：%s，共 %d 页合排为 %d 张纸" % (
-                "、".join("%s %d 页" % (CATEGORY_LABELS[c], n) for c, n in counts.items()),
-                sum(counts.values()), len(banded)))
+                "、".join(parts), len(seen_pages), len(banded)))
 
     # ---------- 2. 写入 ----------
     out = fitz.open()
@@ -1698,12 +1753,26 @@ def merge_pdfs(
                     report.written_pages += 1
                     names = " + ".join(u[0].path.name for u in unit)
                     imgs = sum(1 for u in unit if u[0].is_image)
-                    report.actions.append(
-                        "第%d页 拼版（%d 张合排%s%s，带间裁切虚线）：%s"
-                        % (order, len(unit),
-                           "、竖版转 90°" if allow_rotate else "",
-                           "、含图片 %d 张" % imgs if imgs else "", names))
+                    if all(u is unit[0] for u in unit):
+                        # 同一张材料在一页里重复放：酒店发票同页双份
+                        report.actions.append(
+                            "第%d页 %s同页双份（同一张票放 %d 份%s，带间裁切虚线）：%s"
+                            % (order,
+                               CATEGORY_LABELS.get(si.category, si.category),
+                               len(unit),
+                               "、含图片" if si.is_image else "",
+                               si.path.name))
+                    else:
+                        report.actions.append(
+                            "第%d页 拼版（%d 张合排%s%s，带间裁切虚线）：%s"
+                            % (order, len(unit),
+                               "、竖版转 90°" if allow_rotate else "",
+                               "、含图片 %d 张" % imgs if imgs else "", names))
+                    warned = set()
                     for u in unit:
+                        if id(u) in warned:
+                            continue
+                        warned.add(id(u))
                         for w in u[1].warnings:
                             report.warnings.append(
                                 ("%s 第%d页" % (u[0].path.name, u[1].page_no + 1), w))
@@ -1720,7 +1789,17 @@ def merge_pdfs(
                     shrunk = write_image_keep_page(out, doc, pi)
                 elif opts.size_mode == SIZE_KEEP:
                     # 保真路径：原样复制页面对象，零重绘、零质量损失
-                    out.insert_pdf(doc, from_page=pi.page_no, to_page=pi.page_no)
+                    if _page_has_marks(doc, pi.page_no):
+                        # 有签名等批注：先烘焙成页面内容再复制，免得后续丢失
+                        tmp = fitz.open()
+                        try:
+                            tmp.insert_pdf(doc, from_page=pi.page_no, to_page=pi.page_no)
+                            _flatten_marks(tmp)
+                            out.insert_pdf(tmp)
+                        finally:
+                            tmp.close()
+                    else:
+                        out.insert_pdf(doc, from_page=pi.page_no, to_page=pi.page_no)
                     page = out[out.page_count - 1]
 
                     if pi.new_crop:
@@ -1732,6 +1811,7 @@ def merge_pdfs(
                     tmp = fitz.open()
                     try:
                         tmp.insert_pdf(doc, from_page=pi.page_no, to_page=pi.page_no)
+                        _flatten_marks(tmp)      # 签名并入内容后再旋转 / 置入
                         tp = tmp[0]
                         if pi.new_crop:
                             tp.set_cropbox(fitz.Rect(*pi.new_crop))
@@ -2068,7 +2148,7 @@ def build_parser() -> argparse.ArgumentParser:
     opt.add_argument("--no-organize", action="store_true",
                      help="关闭报销顺序整理（默认按 酒店发票→报销单→火车/飞机→其他→封面 排列）")
     opt.add_argument("--no-band-merge", action="store_true",
-                     help="关闭拼版（默认酒店发票 / 机票火车票两张一页、其他材料三张一页且竖版转 90°，"
+                     help="关闭拼版（默认酒店发票每张一页、同页双份；机票 / 火车票两张一页、其他材料三张一页且竖版转 90°，"
                           "带间画裁切虚线；--size keep 下本就不生效）")
     opt.add_argument("--no-hotel-merge", action="store_true",
                      dest="no_band_merge", help=argparse.SUPPRESS)   # 旧名，等同 --no-band-merge
@@ -2338,7 +2418,7 @@ def _build_gui():
             ).pack(side="left")
             ttk.Checkbutton(
                 row2b, variable=self.var_band, command=self._refresh_tree,
-                text="拼版：酒店 / 机票两张一页，其他材料三张一转一页",
+                text="拼版：酒店每张一页同页双份，机票两张一页，其他材料三张一转一页",
             ).pack(side="left", padx=(12, 0))
             ttk.Checkbutton(
                 row2b, variable=self.var_scan,

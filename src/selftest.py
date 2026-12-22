@@ -572,29 +572,37 @@ def main() -> int:
             doc.close()
         return sorted(out_y)
 
-    check("H2 酒店 / 机票 / 其他材料各自拼版，总页数 5", len(texts) == 5,
+    # 酒店发票：每张独占一页、同页上下两份相同的票；其余类别仍照旧拼版
+    check("H2 三张酒店票各占一页同页双份，加上其余材料共 6 页", len(texts) == 6,
           "实际 %d 页" % len(texts))
-    check("H3 首位是酒店发票拼版页（含两张，且不含结账单）",
-          len(texts) > 0 and "桔子水晶酒店" in texts[0] and "海滨酒店" in texts[0]
-          and "结账单" not in texts[0],
+    check("H3 首位是酒店发票同页双份（只有桔子水晶酒店，同页出现两次，不含结账单）",
+          len(texts) > 0 and texts[0].count("桔子水晶酒店") == 2
+          and "海滨酒店" not in texts[0] and "结账单" not in texts[0],
           texts[0][:44] if texts else "")
-    check("H4 第二位是差旅费报销单（不拼版，独占一页）",
-          len(texts) > 1 and "差旅费报销单" in texts[1] and "铁路" not in texts[1])
+    check("H3b 第二张酒店票也独占一页、同页出现两次，不与第一张混排",
+          len(texts) > 1 and texts[1].count("海滨酒店") == 2
+          and "桔子水晶酒店" not in texts[1],
+          texts[1][:44] if len(texts) > 1 else "")
+    check("H4 第三位是差旅费报销单（不拼版，独占一页）",
+          len(texts) > 2 and "差旅费报销单" in texts[2] and "铁路" not in texts[2])
     check("H5 机票行程单与火车票拼在同一页",
-          len(texts) > 2 and "行程单" in texts[2] and ("铁路" in texts[2] or "火车" in texts[2]),
-          texts[2][:44] if len(texts) > 2 else "")
-    check("H6 酒店结账单与出差说明同属其他材料，拼在同一页",
-          len(texts) > 3 and "结账单" in texts[3] and "出差情况说明" in texts[3],
+          len(texts) > 3 and "行程单" in texts[3] and ("铁路" in texts[3] or "火车" in texts[3]),
           texts[3][:44] if len(texts) > 3 else "")
+    check("H6 酒店结账单与出差说明同属其他材料，拼在同一页",
+          len(texts) > 4 and "结账单" in texts[4] and "出差情况说明" in texts[4],
+          texts[4][:44] if len(texts) > 4 else "")
     check("H7 票据粘贴单封面排在最后",
           len(texts) > 0 and "票据粘贴单" in texts[-1])
-    check("H8 酒店发票只占半页（页面高度不变，内容各占上下半区）",
+    check("H8 酒店发票同页双份仍是一张 A4（页面高度不变，内容占上下两带）",
           rep_h.ok and all(abs(r["h"] - A4_H) < 2 for r in inspect(rep_h.output)))
-    check("H9 每张拼版页都画了裁切虚线，两拼一页只有一条",
-          rep_h.ok and all(len(cut_lines(rep_h.output, i)) == 1 for i in (0, 2, 3)),
-          str([len(cut_lines(rep_h.output, i)) for i in (0, 2, 3)] if rep_h.ok else "无输出"))
+    check("H9 每张拼版页都画了裁切虚线（酒店同页双份共两条带、一条虚线）",
+          rep_h.ok and all(len(cut_lines(rep_h.output, i)) == 1 for i in (0, 1, 3, 4)),
+          str([len(cut_lines(rep_h.output, i)) for i in (0, 1, 3, 4)] if rep_h.ok else "无输出"))
     check("H10 不拼版的整页材料上没有虚线",
-          rep_h.ok and not cut_lines(rep_h.output, 1) and not cut_lines(rep_h.output, 4))
+          rep_h.ok and not cut_lines(rep_h.output, 2) and not cut_lines(rep_h.output, 5))
+    check("H10b 报告逐页写明酒店发票同页双份",
+          rep_h.ok and any("酒店发票同页双份" in a for a in rep_h.actions),
+          "报告动作=%s" % [a for a in (rep_h.actions if rep_h.ok else []) if "酒店" in a])
 
     # 关掉拼版 → 页数应恢复为 8
     opts_h2 = im.Options(scan_output=False, size_mode=im.SIZE_KEEP, organize=True, band_merge=False,
@@ -1104,22 +1112,31 @@ def main() -> int:
     check("N1 合并成功", rep_n.ok)
 
     merged_text = ""
+    n_texts: List[str] = []
     if rep_n.ok:
         _dn = fitz.open(str(rep_n.output))
-        merged_text = "\n".join(_dn[i].get_text() for i in range(_dn.page_count))
+        n_texts = [_dn[i].get_text() for i in range(_dn.page_count)]
+        merged_text = "\n".join(n_texts)
         page_count_n = _dn.page_count
         _dn.close()
     else:
         page_count_n = 0
 
-    check("N2 两张横向酒店票拼成一页", page_count_n == 1, "实际 %d 页" % page_count_n)
-    check("N3 两张票的关键信息都在（下半截没被切）",
-          merged_text.count(KEY) == 2,
+    check("N2 两张横向酒店票各占一页、每页同票双份", page_count_n == 2,
+          "实际 %d 页" % page_count_n)
+    check("N3 每张票上下两份的关键信息都在（下半截没被切）",
+          merged_text.count(KEY) == 4,
           "命中「%s」%d 次" % (KEY, merged_text.count(KEY)))
-    check("N4 两张票的号码都在",
-          "26112000003833356171" in merged_text and "26112000003869656831" in merged_text,
+    check("N4 每页只有一种发票号码且各出现两次（不把两张不同的票拼一页）",
+          len(n_texts) == 2
+          and n_texts[0].count("26112000003833356171") == 2
+          and "26112000003869656831" not in n_texts[0]
+          and n_texts[1].count("26112000003869656831") == 2
+          and "26112000003833356171" not in n_texts[1],
           "号码缺失" if merged_text else "无文本")
-
+    check("N5 每页上下两条带都有内容（同票双份不是只画一份）",
+          rep_n.ok and all(band_ink_count(rep_n.output, i, 2) == 2 for i in range(2)),
+          str([band_ink_count(rep_n.output, i, 2) for i in range(2)] if rep_n.ok else "无输出"))
     # ================= 用例 P：输出为扫描件 =================
     print()
     print("-" * 70)
@@ -1772,12 +1789,20 @@ def main() -> int:
         d_q2 = fitz.open(str(rep_q2.output))
         inks_q2 = [im._ink_box(pg, 72) for pg in d_q2]
         d_q2.close()
-    check("Q2 三张酒店发票排两页：第三张独占半页，下半页留白不塞别的材料",
-          len(inks_q2) == 2 and inks_q2[1] is not None
-          and inks_q2[1].y1 < A4_H * 0.55,
-          "页数=%d 第2页内容底边=%s（页高 %.0f）"
-          % (len(inks_q2),
-             "%.0f" % inks_q2[1].y1 if len(inks_q2) > 1 and inks_q2[1] else "-", A4_H))
+    q2_texts: List[str] = []
+    if rep_q2.ok:
+        _dq2 = fitz.open(str(rep_q2.output))
+        q2_texts = [_dq2[i].get_text() for i in range(_dq2.page_count)]
+        _dq2.close()
+    check("Q2 三张酒店发票各排一页、每页同票双份（不与别的发票混排，下半页不空白）",
+          len(inks_q2) == 3 and len(q2_texts) == 3
+          and all(t.count("26112000003833356%03d" % i) == 2
+                  and all(("26112000003833356%03d" % j) not in t
+                          for j in (1, 2, 3) if j != i)
+                  for i, t in enumerate(q2_texts, 1))
+          and all(inks_q2[i] is not None and inks_q2[i].y1 > A4_H * 0.75 for i in range(3)),
+          "页数=%d 各页内容底边=%s"
+          % (len(inks_q2), ["%.0f" % b.y1 if b else "-" for b in inks_q2]))
 
     make_q_footer("机票发票_带页脚.pdf")
     doc_q3 = im._open_source(qdir / "机票发票_带页脚.pdf")
@@ -1953,6 +1978,163 @@ def main() -> int:
           and raw_wm.height > 550 and abs(main_wm.height - 207) < 8,
           "全墨迹高 %.0fpt（含水印）→ 内容框高 %.0fpt（正文 207pt）"
           % (raw_wm.height if raw_wm else -1, main_wm.height if main_wm else -1))
+
+    # ================= 用例 S：电子签名 / 批注保留 =================
+    print()
+    print("-" * 70)
+    print("用例 S：合并后保留电子签名（Widget /FT /Sig）与批注外观")
+    print("-" * 70)
+    sdir = workdir / "签名保留"
+    sdir.mkdir(exist_ok=True)
+    SIG_RECT = fitz.Rect(330, 602, 480, 652)
+
+    def red_pixels(page, clip: Optional[fitz.Rect] = None) -> int:
+        """数页面上的红色像素。签名外观特意用红色，便于和黑色正文区分。"""
+        pix = page.get_pixmap(dpi=72, clip=clip) if clip is not None else page.get_pixmap(dpi=72)
+        if np is not None:
+            a = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.stride)
+            a = a[:, : pix.width * 3].reshape(pix.height, pix.width, 3).astype(np.int16)
+            mask = ((a[:, :, 0] - a[:, :, 1] > 60)
+                    & (a[:, :, 0] - a[:, :, 2] > 60) & (a[:, :, 0] > 120))
+            return int(mask.sum())
+        n = 0
+        s = pix.samples
+        for i in range(0, len(s), 3):
+            if s[i] - s[i + 1] > 60 and s[i] - s[i + 2] > 60 and s[i] > 120:
+                n += 1
+        return n
+
+    def make_s_signed(name: str, title: str) -> None:
+        """造一页带电子签名的说明：红色签名折线只在 /Widget /FT /Sig 的 /AP 外观里。
+
+        与真实「王新龙-出差申请补办情况说明」同一种结构：页面内容流里只有正文，
+        页面 get_images() 看不到签名，签名是签名域 Widget 的 appearance stream。
+        """
+        doc = fitz.open()
+        pg = doc.new_page(width=A4_W, height=A4_H)
+        pg.insert_text((70, 115), title, fontsize=20, fontname="china-s")
+        pg.insert_text((70, 592), "说明人（签字）：", fontsize=14, fontname="china-s")
+        form = doc.get_new_xref()
+        doc.update_object(
+            form, "<< /Type /XObject /Subtype /Form /BBox [0 0 150 50] /Resources << >> /FormType 1 >>")
+        doc.update_stream(
+            form, b"q 1 0.1 0.1 RG 6 w 1 J 1 j 10 10 m 40 45 l 70 10 l 100 45 l 140 8 l S Q")
+        sig = doc.get_new_xref()
+        doc.update_object(
+            sig, "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached "
+                 "/M (D:20261027140900+08'00') >>")
+        annot = doc.get_new_xref()
+        # PDF 的 /Rect 是左下原点：显示坐标 y=602..652 → PDF y=189.89..239.89
+        doc.update_object(
+            annot,
+            "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Sign1) /V %d 0 R "
+            "/Rect [330 189.89 480 239.89] /F 132 /AP << /N %d 0 R >> /P %d 0 R >>"
+            % (sig, form, pg.xref))
+        doc.xref_set_key(pg.xref, "Annots", "[%d 0 R]" % annot)
+        doc.xref_set_key(doc.pdf_catalog(), "AcroForm",
+                         "<</Fields [%d 0 R] /SigFlags 3>>" % annot)
+        doc.save(str(sdir / name))
+        doc.close()
+
+    make_s_signed("情况说明_签名.pdf", "关于情况说明")
+    make_s_signed("酒店发票_带签名.pdf", "酒店住宿费电子发票")
+
+    s_src = fitz.open(str(sdir / "情况说明_签名.pdf"))
+    s_src_widgets = len(list(s_src[0].widgets()))
+    s_src_red = red_pixels(s_src[0], SIG_RECT)
+    s_src.close()
+    check("S1 样本是带 /FT /Sig 签名域的 PDF（签名只在 Widget 外观里，红色像素可测）",
+          s_src_widgets == 1 and s_src_red > 100,
+          "签名域=%d 红色像素=%d" % (s_src_widgets, s_src_red))
+
+    rep_s1 = im.merge_pdfs(
+        [sdir / "情况说明_签名.pdf"],
+        im.Options(scan_output=False, output=sdir / "S_置入A4_未扫描.pdf"),
+        log=lambda _m: None)
+    s1_red, s1_widgets, s1_annots = 0, -1, ["?"]
+    if rep_s1.ok:
+        _d = fitz.open(str(rep_s1.output))
+        s1_red = red_pixels(_d[0], SIG_RECT)
+        s1_widgets = len(list(_d[0].widgets()))
+        s1_annots = list(_d[0].annot_xrefs())
+        _d.close()
+    check("S2 置入 A4 纵向（未扫描）后签名还在，且已固化成页面内容",
+          rep_s1.ok and s1_red >= s_src_red * 0.8 and s1_widgets == 0 and not s1_annots,
+          "红色像素=%d（源 %d） 剩余签名域=%d 剩余批注=%s"
+          % (s1_red, s_src_red, s1_widgets, s1_annots))
+
+    rep_s2 = im.merge_pdfs(
+        [sdir / "情况说明_签名.pdf"],
+        im.Options(output=sdir / "S_置入A4_扫描件.pdf"),
+        log=lambda _m: None)
+    s2_red, s2_pages = 0, 0
+    if rep_s2.ok:
+        _d = fitz.open(str(rep_s2.output))
+        s2_pages = _d.page_count
+        s2_red = red_pixels(_d[0], SIG_RECT)
+        _d.close()
+    check("S3 默认扫描件输出同样保留签名（整页栅格化后红色签名仍清晰）",
+          rep_s2.ok and s2_pages == 1 and s2_red >= s_src_red * 0.8,
+          "红色像素=%d（源 %d）" % (s2_red, s_src_red))
+
+    rep_s3 = im.merge_pdfs(
+        [sdir / "情况说明_签名.pdf"],
+        im.Options(size_mode=im.SIZE_KEEP, scan_output=False,
+                   output=sdir / "S_保真未扫描.pdf"),
+        log=lambda _m: None)
+    s3_red, s3_widgets = 0, -1
+    if rep_s3.ok:
+        _d = fitz.open(str(rep_s3.output))
+        s3_red = red_pixels(_d[0], SIG_RECT)
+        s3_widgets = len(list(_d[0].widgets()))
+        _d.close()
+    check("S4 保持原始尺寸模式（未扫描）签名保留且已固化",
+          rep_s3.ok and s3_red >= s_src_red * 0.8 and s3_widgets == 0,
+          "红色像素=%d（源 %d） 剩余签名域=%d" % (s3_red, s_src_red, s3_widgets))
+
+    rep_s4 = im.merge_pdfs(
+        [sdir / "酒店发票_带签名.pdf"],
+        im.Options(scan_output=False, output=sdir / "S_酒店同页双份_带签名.pdf"),
+        log=lambda _m: None)
+    s4_top, s4_bottom, s4_pages = 0, 0, 0
+    if rep_s4.ok:
+        _d = fitz.open(str(rep_s4.output))
+        s4_pages = _d.page_count
+        _pg = _d[0]
+        s4_top = red_pixels(_pg, fitz.Rect(0, 0, _pg.rect.width, _pg.rect.height / 2))
+        s4_bottom = red_pixels(_pg, fitz.Rect(0, _pg.rect.height / 2, _pg.rect.width, _pg.rect.height))
+        _d.close()
+    s4_scale_warnings = sum(1 for _s, w in rep_s4.warnings if "内容放不下" in w)
+    check("S5 拼版双份路径也保留签名：酒店票同页上下两份都带签名，缩放告警只记一次",
+          rep_s4.ok and s4_pages == 1 and s4_top > 100 and s4_bottom > 100
+          and abs(s4_top - s4_bottom) <= max(10, s4_top * 0.1)
+          and s4_scale_warnings == 1,
+          "上半红色=%d 下半红色=%d 缩放告警=%d" % (s4_top, s4_bottom, s4_scale_warnings))
+
+    _d = fitz.open()
+    _pg = _d.new_page(width=A4_W, height=A4_H)
+    _pg.insert_text((70, 115), "关于情况说明", fontsize=20, fontname="china-s")
+    _ink = _pg.add_ink_annot([[(340, 640), (380, 610), (420, 635), (460, 615)]])
+    _ink.set_colors(stroke=(1, 0.1, 0.1))
+    _ink.set_border(width=4)
+    _ink.update()
+    _d.save(str(sdir / "手写批注_情况说明.pdf"))
+    _d.close()
+    _d = fitz.open(str(sdir / "手写批注_情况说明.pdf"))
+    ink_src = red_pixels(_d[0])
+    _d.close()
+    rep_s5 = im.merge_pdfs(
+        [sdir / "手写批注_情况说明.pdf"],
+        im.Options(scan_output=False, output=sdir / "S_手写批注_未扫描.pdf"),
+        log=lambda _m: None)
+    ink_out = 0
+    if rep_s5.ok:
+        _d = fitz.open(str(rep_s5.output))
+        ink_out = red_pixels(_d[0])
+        _d.close()
+    check("S6 其他手写批注（Ink）也同样保留，不随重绘丢失",
+          rep_s5.ok and ink_src > 50 and ink_out >= ink_src * 0.8,
+          "批注红色像素=%d（源 %d）" % (ink_out, ink_src))
 
     # ================= 用例 R：其他材料内部同类型归拢 =================
     print()

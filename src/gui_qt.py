@@ -802,7 +802,7 @@ class MainWindow(QWidget):
 
         # 处理开关：7 个开关分两行
         self.chk_organize = QCheckBox("整理报销顺序")
-        self.chk_band = QCheckBox("小票拼版（酒店 / 机票 / 其他）")
+        self.chk_band = QCheckBox("小票拼版（酒店同页双份 / 机票 / 其他）")
         self.chk_autorot = QCheckBox("自动扶正横躺内容")
         self.chk_fixclip = QCheckBox("恢复被裁切内容")
         self.chk_report = QCheckBox("生成报告")
@@ -850,7 +850,7 @@ class MainWindow(QWidget):
 
         hint = QLabel(
             "整理顺序：酒店发票 → 差旅费报销单 → 火车 / 飞机票据 → 其他材料 → 票据粘贴单封面\n"
-            "拼版：酒店 / 机票两张一页，其他材料三张一转一页，带间画裁切虚线便于裁剪\n"
+            "拼版：酒店发票每张一页、同页双份；机票 / 火车票两张一页；其他材料三张一转一页，带间画裁切虚线便于裁剪\n"
             "图片按「其他材料」处理（三张一转、可拼版）")
         hint.setObjectName("hint")
         outer.addWidget(hint)
