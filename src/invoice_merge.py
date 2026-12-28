@@ -43,13 +43,15 @@ import sys
 import tempfile
 import threading
 import traceback
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 # --------------------------------------------------------------------------
 # 依赖
@@ -225,6 +227,11 @@ LIGHT_INK_LUMA = 200                   # 灰度 >= 该值的带子视为水印/�
 EDGE_TOL = 2.0                         # 内容距页边小于该值(pt)视为贴边
 CLIP_TOL = 1.0                         # 内容超出页面超过该值(pt)判定为被裁切
 
+# 报销金额汇总
+DEFAULT_ALLOWANCE_PER_DAY = 200.0      # 伙食 + 市内交通补助：默认 200 元/天
+CENT = Decimal("0.01")
+ZERO_YUAN = Decimal("0.00")
+
 # 内容框里剔除「孤立小碎片」的门槛。典型场景：整页 A4 单据的正文只占上半页，
 # 底部单独一行「第 1 页 / 共 1 页」。若不剔除，墨迹框会被这行 8pt 小字撑满整页，
 # 拼到半页带子里只能缩到 49%，正文小到看不清 —— 用户反馈"下面一小点可以忽略"。
@@ -369,6 +376,63 @@ class Options:
     auto_print: bool = False            # 合并完成后直接送打印
     printer: Optional[str] = None       # 目标打印机，None 表示系统默认
     print_copies: int = 1
+    summarize: bool = True              # 识别发票金额并汇总报销总额
+    allowance_per_day: float = DEFAULT_ALLOWANCE_PER_DAY   # 补助标准（元/天）
+    trip_days: int = 0                  # 出差天数；0 = 自动识别（审批单 → 文件夹名）
+    ocr_scanned: bool = True            # 扫描件/图片无文字层时尝试 OCR（需系统 tesseract）
+    input_folder: Optional[Path] = None # 文件夹输入时的根目录，用于读取日期范围
+
+
+@dataclass
+class InvoiceInfo:
+    """识别到的一张发票。金额为票面含税合计（价税合计 / 票价 / 合计）。"""
+
+    path: Path
+    page_no: int
+    kind: str
+    invoice_number: str
+    amount: Decimal
+    issued_date: str = ""
+    source: str = "text"                # text=PDF 文字层；ocr=OCR 识别
+    note: str = ""
+
+    @property
+    def where(self) -> str:
+        return "%s 第%d页" % (self.path.name, self.page_no + 1)
+
+
+@dataclass
+class TripRange:
+    """一段出差日期（含首尾两天）。"""
+
+    start: date
+    end: date
+    source: str = ""
+    stated_days: int = 0
+
+    @property
+    def days(self) -> int:
+        return (self.end - self.start).days + 1
+
+
+@dataclass
+class ReimbursementSummary:
+    """报销汇总：发票去重合计 + 出差天数 × 补助标准。"""
+
+    invoices: List[InvoiceInfo] = field(default_factory=list)
+    duplicates: List[Tuple[str, str]] = field(default_factory=list)    # (位置, 说明)
+    unrecognized: List[Tuple[str, str]] = field(default_factory=list)  # (文件/页, 说明)
+    invoice_total: Decimal = field(default_factory=lambda: ZERO_YUAN)
+    allowance_per_day: Decimal = field(
+        default_factory=lambda: Decimal(str(DEFAULT_ALLOWANCE_PER_DAY)).quantize(CENT))
+    trip_days: int = 0
+    trip_ranges: List[TripRange] = field(default_factory=list)
+    trip_source: str = ""
+    allowance_total: Decimal = field(default_factory=lambda: ZERO_YUAN)
+    grand_total: Decimal = field(default_factory=lambda: ZERO_YUAN)
+    notes: List[str] = field(default_factory=list)
+    ocr_used: int = 0
+    ocr_available: bool = False
 
 
 @dataclass
@@ -388,6 +452,7 @@ class MergeReport:
     elapsed: float = 0.0
     output_size: int = 0
     error: str = ""
+    reimbursement: Optional[ReimbursementSummary] = None
 
     @property
     def ok(self) -> bool:
@@ -919,6 +984,754 @@ def _flatten_marks(doc) -> None:
     if not has_marks:
         return
     doc.bake(annots=True, widgets=True)
+
+
+# --------------------------------------------------------------------------
+# 发票金额识别与报销汇总
+# --------------------------------------------------------------------------
+
+_TESSERACT_STATE: Optional[Dict[str, object]] = None
+
+
+def _norm_nfkc(text: str) -> str:
+    """全角 / 兼容汉字（如 PDF 里的「⽇」「⼦」）统一成常用字符，方便正则。"""
+    return unicodedata.normalize("NFKC", text or "")
+
+
+def _to_decimal(text: str) -> Optional[Decimal]:
+    s = str(text).replace(",", "").replace("，", "").strip()
+    if not s:
+        return None
+    try:
+        value = Decimal(s)
+    except (InvalidOperation, ValueError):
+        return None
+    if not value.is_finite():
+        return None
+    return value.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def _fmt_money(value: Decimal) -> str:
+    return "¥%s" % format(value.quantize(CENT, rounding=ROUND_HALF_UP), ",.2f")
+
+
+def _ocr_tool() -> Optional[str]:
+    """系统里可用、且带 chi_sim 语言包的 tesseract 路径；没有就返回 None。"""
+    global _TESSERACT_STATE
+    if _TESSERACT_STATE is None:
+        exe = shutil.which("tesseract")
+        ok = False
+        if exe:
+            try:
+                proc = subprocess.run(
+                    [exe, "--list-langs"], capture_output=True, timeout=10,
+                    text=True, errors="ignore")
+                out = (proc.stdout or "") + (proc.stderr or "")
+                ok = proc.returncode == 0 and "chi_sim" in out
+            except Exception:
+                ok = False
+        _TESSERACT_STATE = {"exe": exe if ok else None}
+    return _TESSERACT_STATE.get("exe")  # type: ignore[return-value]
+
+
+def _ocr_page_texts(page, psms: Sequence[str] = ("4",)) -> List[str]:
+    """把一页渲染成图片后按多个 psm 模式跑 tesseract；工具缺失/失败返回空串列表。
+
+    单次 psm 结果不稳定：同一张扫描发票，psm 4/6 常拿到明细行却漏掉
+    「（小写）」那一行，psm 11 能拿到合计但拿不到部分标签。所以扫描发票
+    会先跑 psm 11，确认像发票后再补跑 psm 6 / 4，金额取各模式中的票面合计。
+    """
+    exe = _ocr_tool()
+    if not exe:
+        return []
+    temp = Path(tempfile.mkdtemp(prefix="invoice_ocr_"))
+    try:
+        long_side = max(page.rect.width, page.rect.height, 1.0)
+        zoom = min(300.0 / 72.0, 3600.0 / long_side)
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom),
+                              colorspace=fitz.csRGB, alpha=False)
+        pix.save(str(temp / "page.png"))
+        env = dict(os.environ)
+        env.setdefault("OMP_THREAD_LIMIT", "1")
+        # 传相对路径并以临时目录为工作目录：个别 macOS 环境里 tesseract
+        # 用绝对 /tmp 路径会读不到刚写出的图片。
+        results: List[str] = []
+        for psm in psms:
+            proc = subprocess.run(
+                [exe, "page.png", "stdout", "-l", "chi_sim+eng", "--psm", str(psm)],
+                cwd=str(temp), capture_output=True, timeout=60, env=env)
+            if proc.returncode == 0:
+                results.append(proc.stdout.decode("utf-8", errors="ignore"))
+            else:
+                results.append("")
+        return results
+    except Exception:
+        return []
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def _ocr_page(page) -> str:
+    """单个 psm 模式的 OCR 文本（保留给诊断/测试用）。"""
+    texts = _ocr_page_texts(page, ("4",))
+    return texts[0] if texts else ""
+
+
+def _prep_words(page) -> List[Tuple[float, float, float, float, str]]:
+    """取页面的词及坐标，文字做 NFKC 归一化。"""
+    out: List[Tuple[float, float, float, float, str]] = []
+    try:
+        raw = page.get_text("words")
+    except Exception:
+        return out
+    for item in raw:
+        x0, y0, x1, y1, txt = item[:5]
+        t = _norm_nfkc(str(txt)).strip()
+        if t:
+            out.append((float(x0), float(y0), float(x1), float(y1), t))
+    return out
+
+
+def _currency_amounts(text: str) -> List[Decimal]:
+    """提取文本里带 ¥/￥/CNY/RMB 标记的金额（支持负数）。"""
+    s = _norm_nfkc(text)
+    pat = re.compile(
+        r"(?P<pre>-)?\s*(?:CNY|RMB|[¥￥])\s*(?P<post>-)?\s*"
+        r"(?P<num>\d[\d,]*(?:\.\d{1,2})?)", re.I)
+    out: List[Decimal] = []
+    for m in pat.finditer(s):
+        value = _to_decimal(m.group("num"))
+        if value is None:
+            continue
+        if m.group("pre") or m.group("post"):
+            value = -abs(value)
+        out.append(value)
+    return out
+
+
+def _guess_total_from_amounts(amounts: Sequence[Decimal]) -> Optional[Decimal]:
+    """兜底选票面合计：正常发票取最大值（价税合计 ≥ 不含税金额 / 税额），
+    全是负数（红字发票）取绝对值最大的负值。"""
+    if not amounts:
+        return None
+    pos = [a for a in amounts if a > 0]
+    if pos:
+        return max(pos)
+    neg = [a for a in amounts if a < 0]
+    if neg:
+        return min(neg)
+    return ZERO_YUAN
+
+
+def _row_amount_after_label(
+    words: Sequence[Tuple[float, float, float, float, str]],
+    label: Tuple[float, float, float, float, str],
+) -> Optional[Decimal]:
+    """取同一行里标签右侧的金额（「小写 ¥ 869.67」「票价: ￥208.00」）。"""
+    cy = (label[1] + label[3]) / 2.0
+    h = max(1.0, label[3] - label[1])
+    row = [
+        w for w in words
+        if abs((w[1] + w[3]) / 2.0 - cy) <= max(6.0, 0.9 * max(h, w[3] - w[1]))
+        and w[2] >= label[0] - 0.5
+    ]
+    row.sort(key=lambda w: w[0])
+    seg = " ".join(w[4] for w in row)
+    for pat in (
+        r"(?:CNY|RMB|[¥￥])\s*-?\s*(\d[\d,]*(?:\.\d{1,2})?)",
+        r"(-?\d[\d,]*(?:\.\d{1,2})?)",
+    ):
+        m = re.search(pat, seg, re.I)
+        if m:
+            # 若负号在货币符号前，上面第一式已把符号与数字一起匹配但未带上前置负号
+            start = m.start(0)
+            text = seg[max(0, start - 1):m.end(1)]
+            val = _to_decimal(m.group(1))
+            if val is not None and text.lstrip().startswith("-"):
+                val = -abs(val)
+            if val is not None:
+                return val
+    return None
+
+
+def _air_total_from_words(
+    words: Sequence[Tuple[float, float, float, float, str]],
+) -> Optional[Decimal]:
+    """航空行程单：标签行下面是数值行，「合计」列对应最右侧的 CNY 金额。"""
+    for lab in words:
+        if not re.fullmatch(r"合计", lab[4].strip()):
+            continue
+        band = [
+            w for w in words
+            if lab[3] + 1.0 <= w[1] <= lab[3] + 30.0 and w[0] >= lab[0] - 30.0
+        ]
+        if not band:
+            continue
+        band.sort(key=lambda w: (round(w[1], 1), w[0]))
+        amounts = _currency_amounts(" ".join(w[4] for w in band))
+        if amounts:
+            return _guess_total_from_amounts(amounts)
+    return None
+
+
+def _extract_amount(
+    norm_text: str,
+    words: Optional[Sequence[Tuple[float, float, float, float, str]]],
+    kind_key: str,
+) -> Optional[Decimal]:
+    if words:
+        if kind_key == "air":
+            val = _air_total_from_words(words)
+            if val is not None:
+                return val
+        if kind_key == "vat":
+            for lab in words:
+                if "小写" in lab[4]:
+                    val = _row_amount_after_label(words, lab)
+                    if val is not None:
+                        return val
+        elif kind_key == "rail":
+            for lab in words:
+                if "票价" in lab[4]:
+                    val = _row_amount_after_label(words, lab)
+                    if val is not None:
+                        return val
+        # 通用标签兜底
+        for key in ("小写", "票价", "价税合计", "合计"):
+            for lab in words:
+                if key in lab[4] and not (key == "合计" and "价税" in lab[4]):
+                    val = _row_amount_after_label(words, lab)
+                    if val is not None:
+                        return val
+    # 文本兜底：带货币符号的金额里选票面合计（OCR 文本也走这里）
+    return _guess_total_from_amounts(_currency_amounts(norm_text))
+
+
+def _detect_invoice_kind(norm_text: str) -> Tuple[str, str]:
+    """返回 (内部类别, 展示名称)；不是发票时返回 ("", "")。"""
+    compact = re.sub(r"\s+", "", norm_text)
+    if "航空运输电子客票行程单" in compact:
+        return "air", "航空运输电子客票行程单"
+    if "铁路电子客票" in compact:
+        return "rail", "铁路电子客票"
+    if "增值税专用发票" in compact:
+        return "vat", "增值税专用发票"
+    if "增值税普通发票" in compact or "普通发票" in compact:
+        return "vat", "电子发票（普通发票）"
+    if "发票号码" in compact:
+        if "价税合计" in compact:
+            return "vat", "发票（增值税）"
+        if "票价" in compact:
+            return "generic", "票据（票价）"
+        return "generic", "发票"
+    if "电子发票" in compact and ("价税合计" in compact or "票价" in compact):
+        return "generic", "电子发票"
+    return "", ""
+
+
+def _extract_invoice_number(
+    norm_text: str,
+    words: Optional[Sequence[Tuple[float, float, float, float, str]]] = None,
+) -> str:
+    # 1) 用词坐标：标签和号码常在同一行但相距一段距离（PDF 文本流顺序会打乱）
+    if words:
+        for lab in words:
+            if "发票号码" not in lab[4]:
+                continue
+            m = re.search(r"发票号码\D*?(\d{8,24})", lab[4])
+            if m:
+                return m.group(1)
+            cy = (lab[1] + lab[3]) / 2.0
+            same_row = [
+                w for w in words
+                if w is not lab
+                and abs((w[1] + w[3]) / 2.0 - cy)
+                <= max(6.0, 0.9 * max(lab[3] - lab[1], w[3] - w[1]))
+                and w[0] >= lab[2] - 2.0
+                and re.fullmatch(r"\d{8,24}", w[4].replace(" ", ""))
+            ]
+            if same_row:
+                same_row.sort(key=lambda w: w[0] - lab[2])
+                return same_row[0][4].replace(" ", "")
+            # 少数版式号码在标签左侧
+            left = [
+                w for w in words
+                if w is not lab
+                and abs((w[1] + w[3]) / 2.0 - cy)
+                <= max(6.0, 0.9 * max(lab[3] - lab[1], w[3] - w[1]))
+                and w[2] <= lab[0] + 2.0
+                and re.fullmatch(r"\d{8,24}", w[4].replace(" ", ""))
+            ]
+            if left:
+                left.sort(key=lambda w: lab[0] - w[2])
+                return left[0][4].replace(" ", "")
+    # 2) 文本行：铁路票 / OCR 常见同一行
+    lines = [ln.strip() for ln in norm_text.splitlines() if ln.strip()]
+    for i, line in enumerate(lines):
+        if "发票号码" not in line:
+            continue
+        after = line.split("发票号码", 1)[1]
+        m = re.search(r"\D*?(\d{8,24})(?!\d)", after)
+        if m:
+            return m.group(1)
+        for nxt in lines[i + 1:i + 4]:
+            m = re.fullmatch(r"\s*(\d{8,24})\s*", nxt)
+            if m:
+                return m.group(1)
+    # 3) 兜底：全篇只有一个 20 位候选时（数电票号码）
+    compact = re.sub(r"\s+", "", norm_text)
+    cands = re.findall(r"(?<!\d)(\d{20})(?!\d)", compact)
+    unique = list(dict.fromkeys(cands))
+    if len(unique) == 1:
+        return unique[0]
+    return ""
+
+
+def _extract_issued_date(
+    norm_text: str,
+    words: Optional[Sequence[Tuple[float, float, float, float, str]]] = None,
+) -> str:
+    if words:
+        for lab in words:
+            if "开票日期" not in lab[4] and "填开日期" not in lab[4]:
+                continue
+            cy = (lab[1] + lab[3]) / 2.0
+            row = [
+                w for w in words
+                if abs((w[1] + w[3]) / 2.0 - cy)
+                <= max(6.0, 0.9 * max(lab[3] - lab[1], w[3] - w[1]))
+                and w[0] >= lab[0] - 1.0
+            ]
+            row.sort(key=lambda w: w[0])
+            seg = "".join(w[4] for w in row)
+            m = re.search(r"(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", seg)
+            if not m:
+                m = re.search(r"(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})", seg)
+            if m:
+                try:
+                    return date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+                except ValueError:
+                    pass
+    m = re.search(
+        r"(?:开票日期|填开日期)\s*:?\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日",
+        norm_text)
+    if not m:
+        m = re.search(
+            r"(?:开票日期|填开日期)\s*:?\s*(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})",
+            norm_text)
+    if not m:
+        return ""
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+    except ValueError:
+        return ""
+
+
+def _parse_invoice_text(
+    text: str,
+    words: Optional[Sequence[Tuple[float, float, float, float, str]]] = None,
+) -> Optional[Tuple[str, str, Optional[Decimal], str]]:
+    """识别一页里的发票要素，返回 (票种, 发票号码, 价税合计, 开票日期)。
+
+    不是发票返回 None。是发票但字段缺失时仍返回，调用方把缺失项记入待确认。
+    """
+    norm = _norm_nfkc(text)
+    kind_key, kind_label = _detect_invoice_kind(norm)
+    if not kind_label:
+        return None
+    number = _extract_invoice_number(norm, words)
+    amount = _extract_amount(norm, words, kind_key)
+    issued = _extract_issued_date(norm, words)
+    return kind_label, number, amount, issued
+
+
+def _parse_approval_page(text: str, source: str = "") -> Optional[TripRange]:
+    """从「出差申请审批单」读出起止日期（含首尾）。"""
+    norm = _norm_nfkc(text)
+    compact = re.sub(r"\s+", "", norm)
+    if "出差申请审批单" not in compact and "出差审批单" not in compact:
+        return None
+
+    def _date_after(label: str) -> Optional[date]:
+        m = re.search(
+            label + r"\s*:?\s*(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})",
+            norm)
+        if not m:
+            m = re.search(
+                label + r"\s*:?\s*(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})",
+                compact)
+        if not m:
+            return None
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
+
+    start = _date_after("起始日期")
+    end = _date_after("结束日期")
+    if start is None or end is None or end < start:
+        return None
+    m = re.search(r"出差天数\s*:?\s*(\d+)", compact)
+    stated = int(m.group(1)) if m else 0
+    return TripRange(start=start, end=end, source=source, stated_days=stated)
+
+
+def _folder_date_range(folder: Optional[Path]) -> Optional[TripRange]:
+    if folder is None:
+        return None
+    m = re.search(r"(?<!\d)(20\d{2})(\d{2})(\d{2})\s*[-–—~至]\s*"
+                  r"(20\d{2})(\d{2})(\d{2})(?!\d)", folder.name)
+    if not m:
+        return None
+    try:
+        start = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        end = date(int(m.group(4)), int(m.group(5)), int(m.group(6)))
+    except ValueError:
+        return None
+    if end < start:
+        return None
+    return TripRange(start=start, end=end, source="文件夹名 %s" % folder.name)
+
+
+def _guess_input_folder(paths: Sequence[Path], opts: Options) -> Optional[Path]:
+    if opts.input_folder and Path(opts.input_folder).is_dir():
+        return Path(opts.input_folder)
+    parents = []
+    for p in paths:
+        try:
+            parent = Path(p).expanduser().resolve().parent
+        except Exception:
+            continue
+        if parent not in parents:
+            parents.append(parent)
+    if len(parents) == 1:
+        return parents[0]
+    # 文件来自不同目录时，尝试从第一个文件的上级里找到带日期范围的目录
+    for parent in parents:
+        for cand in [parent] + list(parent.parents)[:3]:
+            if _folder_date_range(cand) is not None:
+                return cand
+    return parents[0] if parents else None
+
+
+def _union_days(ranges: Sequence[TripRange]) -> int:
+    if not ranges:
+        return 0
+    ordered = sorted(ranges, key=lambda r: (r.start, r.end))
+    total = 0
+    cur_s, cur_e = ordered[0].start, ordered[0].end
+    for r in ordered[1:]:
+        if r.start <= cur_e + timedelta(days=1):
+            if r.end > cur_e:
+                cur_e = r.end
+        else:
+            total += (cur_e - cur_s).days + 1
+            cur_s, cur_e = r.start, r.end
+    total += (cur_e - cur_s).days + 1
+    return total
+
+
+def _ocr_invoice(
+    page,
+    name: str = "",
+) -> Tuple[Optional[Tuple[str, str, Optional[Decimal], str]], str]:
+    """对一个无文字层页面做 OCR 并合并多 psm 的识别结果。
+
+    先用稀疏布局 psm 11 快速试探；像发票（有发票字样/号码，或文件名带发票）
+    再补跑 psm 6 / 4。多个模式给出的金额取票面合计（正常票取最大），
+    这样 psm 漏掉「（小写）」那一行时，其它模式仍能把真实合计补回来。
+    """
+    def _strong(text: str) -> bool:
+        c = re.sub(r"\s+", "", _norm_nfkc(text))
+        return any(k in c for k in (
+            "发票号码", "电子发票", "增值税专用发票", "增值税普通发票",
+            "铁路电子客票", "航空运输电子客票行程单"))
+
+    results: List[Tuple[str, str, Optional[Decimal], str]] = []
+    raw_parts: List[str] = []
+    first = _ocr_page_texts(page, ("11",))
+    raw = first[0] if first else ""
+    raw_parts.append(raw)
+    parsed = _parse_invoice_text(raw, None) if raw else None
+    if parsed is not None:
+        results.append(parsed)
+    name_l = name.lower()
+    name_hint = any(h in name_l for h in (
+        "发票", "专票", "普票", "dzfp", "fapiao", "invoice",
+        "铁路电子客票", "行程单"))
+    if results or _strong(raw) or name_hint:
+        for text in _ocr_page_texts(page, ("6", "4")):
+            if not text:
+                continue
+            raw_parts.append(text)
+            p = _parse_invoice_text(text, None)
+            if p is not None:
+                results.append(p)
+    if not results:
+        return None, "\n".join(x for x in raw_parts if x)
+    kinds = [x[0] for x in results]
+    kind = next(
+        (k for k in kinds if any(w in k for w in ("增值税", "铁路", "航空"))),
+        kinds[0])
+    numbers = [x[1] for x in results if x[1]]
+    number = ""
+    if numbers:
+        # 取出现次数最多、同次数取较长的（20 位数电票号码）
+        number = max(set(numbers), key=lambda n: (numbers.count(n), len(n)))
+    amounts = [x[2] for x in results if x[2] is not None]
+    amount = _guess_total_from_amounts(amounts)
+    dates = [x[3] for x in results if x[3]]
+    issued = dates[0] if dates else ""
+    return (kind, number, amount, issued), "\n".join(x for x in raw_parts if x)
+
+
+def build_reimbursement_summary(
+    sources: Sequence[SourceInfo],
+    input_paths: Sequence[Path],
+    opts: Options,
+) -> ReimbursementSummary:
+    """在合并之前逐份识别原始材料，汇总发票金额与补助（不读取合并结果，避免双份重复）。"""
+    summary = ReimbursementSummary()
+    summary.allowance_per_day = Decimal(str(max(0.0, float(opts.allowance_per_day)))).quantize(CENT)
+    summary.ocr_available = _ocr_tool() is not None
+    seen_numbers: Dict[str, InvoiceInfo] = {}
+    approvals: List[TripRange] = []
+
+    def _where(name: str, pno: int) -> str:
+        return "%s 第%d页" % (name, pno + 1) if pno >= 0 else name
+
+    for si in sources:
+        if not si.ok:
+            continue
+        try:
+            doc = _open_source(si.path)
+        except Exception:
+            continue
+        try:
+            for pno in range(doc.page_count):
+                page = doc[pno]
+                try:
+                    text = page.get_text()
+                except Exception:
+                    text = ""
+                norm = _norm_nfkc(text)
+                compact = re.sub(r"\s+", "", norm)
+
+                approval = _parse_approval_page(text, "%s 第%d页" % (si.path.name, pno + 1))
+                if approval is not None:
+                    approvals.append(approval)
+                    continue
+
+                words = _prep_words(page) if len(compact) >= 5 else None
+                parsed = _parse_invoice_text(text, words)
+                if parsed is not None:
+                    kind, number, amount, issued = parsed
+                    where = _where(si.path.name, pno)
+                    if not number or amount is None:
+                        missing = []
+                        if not number:
+                            missing.append("发票号码")
+                        if amount is None:
+                            missing.append("票面金额")
+                        summary.unrecognized.append(
+                            (where, "识别为%s，但缺少%s，未计入合计" % (kind, "、".join(missing))))
+                        continue
+                    info = InvoiceInfo(si.path, pno, kind, number, amount,
+                                       issued_date=issued, source="text")
+                    _register_invoice(summary, info, seen_numbers)
+                    continue
+
+                # 无文字层 / 扫描件：尝试 OCR（仅当可用且启用）
+                low_text = len(compact) < 30
+                if low_text and opts.ocr_scanned and summary.ocr_available:
+                    parsed_ocr, ocr_text = _ocr_invoice(page, si.path.name)
+                    if parsed_ocr is not None:
+                        kind, number, amount, issued = parsed_ocr
+                        where = _where(si.path.name, pno)
+                        if not number or amount is None:
+                            summary.unrecognized.append(
+                                (where, "OCR 识别到%s但要素不完整（请人工核对）" % kind))
+                            continue
+                        info = InvoiceInfo(si.path, pno, kind, number, amount,
+                                           issued_date=issued, source="ocr",
+                                           note="OCR识别，建议核对票面")
+                        summary.ocr_used += 1
+                        _register_invoice(summary, info, seen_numbers)
+                        continue
+                    if not ocr_text:
+                        # OCR 运行失败不一定是发票；只在文件名/分类像发票时提示
+                        if _looks_like_invoice_source(si, norm):
+                            summary.unrecognized.append(
+                                (_where(si.path.name, pno),
+                                 "无文字层，OCR 未得到结果；如是发票请人工核对或录入金额"))
+                        continue
+                    if ocr_text and _looks_like_invoice_source(si, ocr_text):
+                        summary.unrecognized.append(
+                            (_where(si.path.name, pno),
+                             "OCR 文本中未识别到完整发票要素，请人工核对"))
+                        continue
+                elif low_text and _looks_like_invoice_source(si, norm):
+                    if not opts.ocr_scanned:
+                        reason = "无文字层且已关闭 OCR（可人工核对或安装带 chi_sim 的 tesseract）"
+                    elif not summary.ocr_available:
+                        reason = "无文字层且 OCR 不可用（需安装带 chi_sim 的 tesseract），请人工核对票面金额"
+                    else:
+                        reason = "无文字层且未运行 OCR，请人工核对票面金额"
+                    summary.unrecognized.append((_where(si.path.name, pno), reason))
+        finally:
+            try:
+                doc.close()
+            except Exception:
+                pass
+
+    summary.invoice_total = sum((inv.amount for inv in summary.invoices), ZERO_YUAN).quantize(CENT)
+
+    # ---- 出差天数：手动优先，其次审批单日期并集，最后文件夹名日期范围 ----
+    folder_range = _folder_date_range(_guess_input_folder(input_paths, opts))
+    if opts.trip_days and opts.trip_days > 0:
+        summary.trip_days = int(opts.trip_days)
+        summary.trip_source = "手动指定（--trip-days / 界面出差天数）"
+        summary.trip_ranges = approvals or ([folder_range] if folder_range else [])
+    elif approvals:
+        # 去重（同一份审批单被重复选中时不重复展示）
+        uniq: List[TripRange] = []
+        for r in approvals:
+            if not any(u.start == r.start and u.end == r.end for u in uniq):
+                uniq.append(r)
+        uniq.sort(key=lambda r: (r.start, r.end))
+        summary.trip_ranges = uniq
+        summary.trip_days = _union_days(uniq)
+        summary.trip_source = "出差审批单"
+        if folder_range is not None and folder_range.days != summary.trip_days:
+            summary.notes.append(
+                "文件夹名日期范围为 %d 天（%s 至 %s），出差审批单按日期并集为 %d 天，已按审批单计算。"
+                % (folder_range.days, folder_range.start.isoformat(),
+                   folder_range.end.isoformat(), summary.trip_days))
+    elif folder_range is not None:
+        summary.trip_ranges = [folder_range]
+        summary.trip_days = folder_range.days
+        summary.trip_source = "文件夹名日期范围（未识别到出差审批单）"
+    else:
+        summary.trip_days = 0
+        summary.trip_source = ""
+        summary.notes.append("未识别到出差天数（没有出差审批单，文件夹名也无日期范围）；补助按 0 计，可用 --trip-days 指定。")
+
+    # 审批单里填写的「出差天数」和日期区间不一致时给出提示
+    for r in summary.trip_ranges:
+        if r.stated_days and r.stated_days != r.days:
+            summary.notes.append(
+                "审批单「%s」填写出差 %d 天，但起止日期含首尾为 %d 天；按日期区间计。"
+                % (r.source, r.stated_days, r.days))
+
+    summary.allowance_total = (
+        summary.allowance_per_day * Decimal(summary.trip_days)
+    ).quantize(CENT)
+    summary.grand_total = (summary.invoice_total + summary.allowance_total).quantize(CENT)
+    return summary
+
+
+def _looks_like_invoice_source(si: SourceInfo, text: str = "") -> bool:
+    """判断一个无文字层/OCR 失败的页面是否可能承载发票，用于只对可疑项提示人工核对。"""
+    name = si.path.name.lower()
+    name_hints = ("发票", "dzfp", "fapiao", "invoice", "专票", "普票",
+                  "铁路电子客票", "行程单")
+    if any(h in name for h in name_hints):
+        return True
+    compact = re.sub(r"\s+", "", _norm_nfkc(text))
+    if any(k in compact for k in (
+            "发票号码", "电子发票", "增值税专用发票", "增值税普通发票",
+            "铁路电子客票", "航空运输电子客票行程单")):
+        return True
+    # 扫描版 PDF 没有文字层时，只能靠文件名/分类判断；图片不凭文件名瞎猜
+    return (not text and not si.is_image
+            and si.category in (CATEGORY_HOTEL, CATEGORY_TRAVEL))
+
+
+def _register_invoice(
+    summary: ReimbursementSummary,
+    info: InvoiceInfo,
+    seen_numbers: Dict[str, InvoiceInfo],
+) -> None:
+    prev = seen_numbers.get(info.invoice_number)
+    if prev is not None:
+        summary.duplicates.append(
+            (info.where, "与 %s 发票号 %s 相同，未重复计入" % (prev.where, info.invoice_number)))
+        return
+    seen_numbers[info.invoice_number] = info
+    summary.invoices.append(info)
+
+
+def summary_console_lines(summary: ReimbursementSummary) -> List[str]:
+    """终端 / 界面日志用的简明汇总（详细明细在报告里）。"""
+    lines = ["", "报销金额汇总："]
+    lines.append("  发票金额：%s（%d 张，已按发票号去重）"
+                 % (_fmt_money(summary.invoice_total), len(summary.invoices)))
+    if summary.trip_source:
+        lines.append("  出差天数：%d 天（%s）" % (summary.trip_days, summary.trip_source))
+    else:
+        lines.append("  出差天数：未识别（补助按 0 计，可用 --trip-days 指定）")
+    lines.append("  伙食/市内交通补助：%d 天 × %s/天 = %s"
+                 % (summary.trip_days, _fmt_money(summary.allowance_per_day),
+                    _fmt_money(summary.allowance_total)))
+    lines.append("  报销总额：%s（发票 %s + 补助 %s）"
+                 % (_fmt_money(summary.grand_total), _fmt_money(summary.invoice_total),
+                    _fmt_money(summary.allowance_total)))
+    return lines
+
+
+def summary_report_lines(summary: ReimbursementSummary) -> List[str]:
+    """写进报告文件的完整汇总：发票逐张明细、重复项、待确认项与补助计算。"""
+    lines: List[str] = ["报销金额汇总", "-" * 46]
+    lines.append("发票金额（去重后 %d 张）：%s"
+                 % (len(summary.invoices), _fmt_money(summary.invoice_total)))
+    if summary.invoices:
+        lines.append("已计入发票（按发票号去重；酒店同页双份只算一次）：")
+        for idx, inv in enumerate(summary.invoices, 1):
+            extra = []
+            if inv.issued_date:
+                extra.append(inv.issued_date)
+            if inv.source == "ocr":
+                extra.append("OCR识别，建议核对")
+            if inv.note and inv.note not in extra:
+                extra.append(inv.note)
+            lines.append(
+                "  %02d. %s  %s  发票号 %s%s  %s"
+                % (idx, _fmt_money(inv.amount), inv.kind, inv.invoice_number,
+                   ("  " + "；".join(extra)) if extra else "", inv.where))
+    else:
+        lines.append("未识别到可用发票；请核对材料是否有文字层/是否已做 OCR。")
+    if summary.duplicates:
+        lines.append("")
+        lines.append("重复发票（未重复计入）：")
+        for where, msg in summary.duplicates:
+            lines.append("  - %s：%s" % (where, msg))
+    if summary.unrecognized:
+        lines.append("")
+        lines.append("未计入 / 待人工确认：")
+        for where, msg in summary.unrecognized:
+            lines.append("  - %s：%s" % (where, msg))
+    lines.append("")
+    if summary.trip_source:
+        lines.append("出差天数：%d 天（来源：%s）" % (summary.trip_days, summary.trip_source))
+        for r in summary.trip_ranges:
+            lines.append("  - %s 至 %s，%d 天（%s）"
+                         % (r.start.isoformat(), r.end.isoformat(), r.days, r.source))
+    else:
+        lines.append("出差天数：未识别（补助按 0 计）")
+    lines.append("补助标准：%s/天（伙食 + 市内交通）" % _fmt_money(summary.allowance_per_day))
+    lines.append("补助金额：%d 天 × %s/天 = %s"
+                 % (summary.trip_days, _fmt_money(summary.allowance_per_day),
+                    _fmt_money(summary.allowance_total)))
+    lines.append("报销总额：%s（发票 %s + 补助 %s）"
+                 % (_fmt_money(summary.grand_total), _fmt_money(summary.invoice_total),
+                    _fmt_money(summary.allowance_total)))
+    if summary.notes:
+        lines.append("")
+        lines.append("汇总说明：")
+        for note in summary.notes:
+            lines.append("  - " + note)
+    lines.append("")
+    return lines
 
 
 def _ink_box(page, dpi: int) -> Optional[fitz.Rect]:
@@ -1710,6 +2523,15 @@ def merge_pdfs(
         report.error = "所有页面都无法处理"
         return report
 
+    # 发票金额 / 报销总额：在合并前识别原始材料，按发票号去重；不读合并结果
+    if opts.summarize:
+        try:
+            say("正在识别发票金额与报销总额…")
+            report.reimbursement = build_reimbursement_summary(sources, paths, opts)
+        except Exception as exc:
+            report.warnings.append(
+                ("报销金额汇总", "识别失败：%s: %s" % (exc.__class__.__name__, exc)))
+
     # 编组：可拼版的材料多张合排一张纸，其余材料各占一页
     units = build_units(plan, opts)
     if opts.band_merge:
@@ -2083,6 +2905,8 @@ def _write_report(report: MergeReport, opts: Options) -> Optional[Path]:
     lines.append("输出页数：%d" % report.written_pages)
     lines.append("处理用时：%.1f 秒" % report.elapsed)
     lines.append("")
+    if report.reimbursement is not None:
+        lines.extend(summary_report_lines(report.reimbursement))
     if report.actions:
         lines.append("处理明细")
         lines.append("-" * 46)
@@ -2157,6 +2981,17 @@ def build_parser() -> argparse.ArgumentParser:
     opt.add_argument("--scan-dpi", type=int, default=300, metavar="N",
                      help="扫描件分辨率，默认 300（A4 上 2480x3508）")
 
+    calc = p.add_argument_group("报销汇总")
+    calc.add_argument("--no-summary", action="store_true",
+                      help="不识别发票金额、不统计报销总额")
+    calc.add_argument("--allowance", type=float, default=DEFAULT_ALLOWANCE_PER_DAY,
+                      metavar="YUAN",
+                      help="伙食 + 市内交通补助标准（元/天），默认 %.0f" % DEFAULT_ALLOWANCE_PER_DAY)
+    calc.add_argument("--trip-days", type=int, default=0, metavar="N",
+                      help="出差天数；默认自动取出差审批单日期并集，其次文件夹名日期范围")
+    calc.add_argument("--no-ocr", action="store_true",
+                      help="扫描件/图片无文字层时不尝试 OCR（需系统 tesseract，带 chi_sim）")
+
     prt = p.add_argument_group("打印")
     prt.add_argument("--print", dest="do_print", action="store_true",
                      help="合并完成后送打印")
@@ -2189,11 +3024,13 @@ def run_cli(argv: Sequence[str]) -> int:
         return 2
 
     files: List[Path] = []
+    input_folder: Optional[Path] = None
     if args.folder:
         folder = Path(args.folder).expanduser()
         if not folder.is_dir():
             print("错误：文件夹不存在 %s" % folder, file=sys.stderr)
             return 2
+        input_folder = folder
         files = list_sources(folder, args.recursive)
         if not files:
             print("错误：该文件夹内没有 PDF 或图片文件", file=sys.stderr)
@@ -2218,6 +3055,11 @@ def run_cli(argv: Sequence[str]) -> int:
         auto_print=args.do_print,
         printer=args.printer,
         print_copies=args.copies,
+        summarize=not args.no_summary,
+        allowance_per_day=max(0.0, float(args.allowance)),
+        trip_days=max(0, int(args.trip_days)),
+        ocr_scanned=not args.no_ocr,
+        input_folder=input_folder,
     )
 
     files = sort_paths(files, opts.sort_mode)
@@ -2256,6 +3098,10 @@ def run_cli(argv: Sequence[str]) -> int:
         if out_pages != total:
             print("（拼版省 %d 页）" % (total - out_pages), end="")
         print(" → 预计输出 %d 页" % out_pages)
+        if opts.summarize:
+            summary = build_reimbursement_summary(infos, files, opts)
+            for line in summary_console_lines(summary):
+                print(line)
         return 0
 
     def say(msg: str) -> None:
@@ -2282,6 +3128,9 @@ def run_cli(argv: Sequence[str]) -> int:
             print("  - %s：%s" % (where, why))
     if report.report_path:
         print("报告：%s" % report.report_path)
+    if report.reimbursement is not None:
+        for line in summary_console_lines(report.reimbursement):
+            print(line)
 
     if opts.auto_print:
         printer = opts.printer
@@ -2344,6 +3193,9 @@ def _build_gui():
             self.var_organize = tk.BooleanVar(value=True)
             self.var_band = tk.BooleanVar(value=True)
             self.var_scan = tk.BooleanVar(value=True)
+            self.var_summary = tk.BooleanVar(value=True)
+            self.var_allowance = tk.StringVar(value="%.0f" % DEFAULT_ALLOWANCE_PER_DAY)
+            self.var_trip_days = tk.StringVar(value="0")
             self.var_output = tk.StringVar(value="")
             # 输出路径框里"我们自动填的那个值"，等于它或为空时才允许随材料刷新
             self._auto_output = ""
@@ -2424,6 +3276,17 @@ def _build_gui():
                 row2b, variable=self.var_scan,
                 text="输出为扫描件（整页图片 300dpi，不留文字层）",
             ).pack(side="left", padx=(12, 0))
+
+            row2c = ttk.Frame(opts)
+            row2c.pack(fill="x", pady=(4, 0))
+            ttk.Checkbutton(row2c, variable=self.var_summary,
+                            text="识别发票并统计报销总额").pack(side="left")
+            ttk.Label(row2c, text="补助标准（元/天）：").pack(side="left", padx=(12, 0))
+            ttk.Spinbox(row2c, from_=0, to=9999, increment=10, width=8,
+                        textvariable=self.var_allowance).pack(side="left")
+            ttk.Label(row2c, text="出差天数（0=自动）：").pack(side="left", padx=(12, 0))
+            ttk.Spinbox(row2c, from_=0, to=366, width=6,
+                        textvariable=self.var_trip_days).pack(side="left")
 
             row3 = ttk.Frame(opts)
             row3.pack(fill="x", pady=(6, 0))
@@ -2657,6 +3520,14 @@ def _build_gui():
 
         # ---------- 合并 ----------
         def _collect_options(self) -> Options:
+            try:
+                allowance = float(self.var_allowance.get().strip() or DEFAULT_ALLOWANCE_PER_DAY)
+            except ValueError:
+                allowance = DEFAULT_ALLOWANCE_PER_DAY
+            try:
+                trip_days = int(float(self.var_trip_days.get().strip() or "0"))
+            except ValueError:
+                trip_days = 0
             return Options(
                 size_mode=self.var_size.get(),
                 sort_mode=self._current_sort(),
@@ -2668,6 +3539,10 @@ def _build_gui():
                 organize=self.var_organize.get(),
                 band_merge=self.var_band.get(),
                 scan_output=self.var_scan.get(),
+                summarize=self.var_summary.get(),
+                allowance_per_day=max(0.0, allowance),
+                trip_days=max(0, trip_days),
+                input_folder=self.base_dir,
             )
 
         def start_merge(self) -> None:
@@ -2837,10 +3712,18 @@ def _build_gui():
                 self.btn_print.configure(state="normal")
                 self.var_status.set("完成：%d 页 -> %s" % (rep.written_pages, rep.output.name))
                 self._log("完成：%s" % rep.output)
+                summary_text = ""
+                if rep.reimbursement is not None:
+                    for line in summary_console_lines(rep.reimbursement):
+                        if line.strip():
+                            self._log(line)
+                    summary_text = "\n".join(summary_console_lines(rep.reimbursement)).strip()
                 if rep.skipped:
                     self._log("跳过 %d 项，详见报告" % len(rep.skipped))
                 detail = "输出：%s\n页数：%d\n大小：%s\n耗时：%.1f 秒" % (
                     rep.output, rep.written_pages, human_size(rep.output_size), rep.elapsed)
+                if summary_text:
+                    detail += "\n\n" + summary_text
                 if rep.skipped:
                     detail += "\n\n跳过 %d 项：\n" % len(rep.skipped)
                     for where, why in rep.skipped[:6]:

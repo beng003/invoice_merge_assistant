@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from decimal import Decimal
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -930,6 +931,13 @@ def main() -> int:
             check("L4c 切到「保持原始尺寸」时表格不再标注拼版",
                   keep_disables_band_note(win),
                   "选中保持原始尺寸后笔记列仍出现「拼版」")
+            check("L4f 报销汇总默认开、补助 200 元/天、出差天数自动",
+                  win.chk_summary.isChecked()
+                  and abs(win._options().allowance_per_day - 200.0) < 1e-6
+                  and win._options().trip_days == 0
+                  and hasattr(win, "summary_label"),
+                  "补助=%s 天数=%s" % (win._options().allowance_per_day,
+                                       win._options().trip_days))
 
             def qt_select(fs, w=win):
                 w.files = fs
@@ -2135,6 +2143,157 @@ def main() -> int:
     check("S6 其他手写批注（Ink）也同样保留，不随重绘丢失",
           rep_s5.ok and ink_src > 50 and ink_out >= ink_src * 0.8,
           "批注红色像素=%d（源 %d）" % (ink_out, ink_src))
+
+    # ================= 用例 V：发票金额识别与报销汇总 =================
+    print()
+    print("-" * 70)
+    print("用例 V：发票金额识别、去重、出差天数与报销总额")
+    print("-" * 70)
+    vroot = workdir / "报销汇总测试"
+    vdir = vroot / "20261129-20261212 测试出差"
+    vdir.mkdir(parents=True, exist_ok=True)
+
+    def make_v_vat(name: str, number: str, net: str, tax: str, total: str) -> None:
+        doc = fitz.open()
+        pg = doc.new_page(width=600, height=400)
+        pg.insert_text((30, 50), "电子发票（增值税专用发票）", fontsize=18, fontname="china-s")
+        pg.insert_text((415, 45), "发票号码：", fontsize=10, fontname="china-s")
+        pg.insert_text((482, 45), number, fontsize=10, fontname="helv")
+        pg.insert_text((415, 62), "开票日期：", fontsize=9, fontname="china-s")
+        pg.insert_text((478, 62), "2026年12月02日", fontsize=9, fontname="china-s")
+        pg.insert_text((380, 250), "¥" + net, fontsize=10, fontname="helv")
+        pg.insert_text((540, 250), "¥" + tax, fontsize=10, fontname="helv")
+        pg.insert_text((50, 300), "价税合计（大写）", fontsize=10, fontname="china-s")
+        pg.insert_text((410, 300), "（小写）", fontsize=10, fontname="china-s")
+        pg.insert_text((450, 290), "¥", fontsize=12, fontname="helv")
+        pg.insert_text((465, 290), total, fontsize=12, fontname="helv")
+        doc.save(str(vdir / name))
+        doc.close()
+
+    def make_v_rail(name: str, number: str, fare: str) -> None:
+        doc = fitz.open()
+        pg = doc.new_page(width=595, height=397)
+        pg.insert_text((30, 60), "电子发票（铁路电子客票）", fontsize=16, fontname="china-s")
+        pg.insert_text((25, 47), "发票号码:", fontsize=10, fontname="china-s")
+        pg.insert_text((95, 47), number, fontsize=10, fontname="helv")
+        pg.insert_text((25, 175), "票价:", fontsize=10, fontname="china-s")
+        pg.insert_text((62, 175), "￥" + fare, fontsize=12, fontname="china-s")
+        doc.save(str(vdir / name))
+        doc.close()
+
+    def make_v_air(name: str, number: str, total: str) -> None:
+        doc = fitz.open()
+        pg = doc.new_page(width=652, height=378)
+        pg.insert_text((30, 60), "电子发票（航空运输电子客票行程单）",
+                       fontsize=14, fontname="china-s")
+        pg.insert_text((466, 87), "发票号码:", fontsize=8, fontname="china-s")
+        pg.insert_text((515, 87), number, fontsize=8, fontname="helv")
+        pg.insert_text((500, 245), "合计", fontsize=8, fontname="china-s")
+        pg.insert_text((530, 258), "CNY", fontsize=8, fontname="helv")
+        pg.insert_text((565, 258), total, fontsize=8, fontname="helv")
+        doc.save(str(vdir / name))
+        doc.close()
+
+    def make_v_approval(name: str, start: str, end: str, days: int) -> None:
+        doc = fitz.open()
+        pg = doc.new_page(width=A4_W, height=A4_H)
+        pg.insert_text((50, 80), "国核信息-出差申请审批单", fontsize=16, fontname="china-s")
+        pg.insert_text((50, 140), "起始日期 %s" % start, fontsize=12, fontname="china-s")
+        pg.insert_text((50, 170), "结束日期 %s" % end, fontsize=12, fontname="china-s")
+        pg.insert_text((50, 200), "出差天数 %d" % days, fontsize=12, fontname="china-s")
+        doc.save(str(vdir / name))
+        doc.close()
+
+    make_v_vat("酒店专票.pdf", "26112000005240878156", "820.44", "49.23", "869.67")
+    shutil.copyfile(vdir / "酒店专票.pdf", vdir / "酒店专票_重复副本.pdf")
+    make_v_rail("高铁票.pdf", "26119110010012887829", "208.00")
+    make_v_air("机票行程单.pdf", "26378324211078891710", "2410.00")
+    make_v_approval("出差审批单1.pdf", "2026-11-29", "2026-12-04", 6)
+    make_v_approval("出差审批单2.pdf", "2026-12-05", "2026-12-12", 8)
+    # 水单只有金额、没有发票号码，不能计入
+    _w = fitz.open()
+    _wp = _w.new_page(width=A4_W, height=A4_H)
+    _wp.insert_text((50, 100), "酒店结账单", fontsize=18, fontname="china-s")
+    _wp.insert_text((50, 150), "合计 ¥805.70", fontsize=14, fontname="china-s")
+    _w.save(str(vdir / "酒店水单.pdf"))
+    _w.close()
+
+    vfiles = im.sort_paths(im.list_sources(vdir), im.SORT_NATURAL)
+    vopts = im.Options(scan_output=False, input_folder=vdir,
+                       output=vroot / "V_汇总.pdf")
+    vsrcs = [im.analyze_source(f, vopts) for f in vfiles]
+    vs = im.build_reimbursement_summary(vsrcs, vfiles, vopts)
+    v_amounts = sorted(str(i.amount) for i in vs.invoices)
+    check("V1 识别三种发票并取含税合计（专票 869.67 / 高铁 208 / 机票 2410）",
+          v_amounts == ["208.00", "2410.00", "869.67"]
+          and len(vs.invoices) == 3,
+          "金额=%s" % v_amounts)
+    check("V2 同发票号的重复副本只算一次，并记录重复项",
+          str(vs.invoice_total) == "3487.67" and len(vs.duplicates) == 1,
+          "合计=%s 重复=%s" % (vs.invoice_total, vs.duplicates))
+    check("V3 结账单只有金额没有发票号码，不计入合计",
+          all("水单" not in i.path.name for i in vs.invoices)
+          and vs.unrecognized == [],
+          "未计入=%s" % vs.unrecognized)
+    check("V4 两份审批单日期并集 14 天，补助 14×200=2800，报销总额 6287.67",
+          vs.trip_days == 14 and vs.trip_source == "出差审批单"
+          and str(vs.allowance_total) == "2800.00"
+          and str(vs.grand_total) == "6287.67",
+          "天数=%s 来源=%s 补助=%s 总额=%s" % (
+              vs.trip_days, vs.trip_source, vs.allowance_total, vs.grand_total))
+    v_rep = im.merge_pdfs(vfiles, vopts, log=lambda _m: None)
+    v_rep_text = v_rep.report_path.read_text(encoding="utf-8") if v_rep.report_path else ""
+    check("V5 合并报告写出报销金额汇总、逐张发票与报销总额",
+          v_rep.ok and v_rep.reimbursement is not None
+          and "报销金额汇总" in v_rep_text
+          and "报销总额：¥6,287.67" in v_rep_text
+          and "酒店专票_重复副本.pdf" in v_rep_text,
+          "报告片段=%s" % (v_rep_text[:80] if v_rep_text else "无"))
+
+    v_ov = im.Options(scan_output=False, input_folder=vdir,
+                      trip_days=3, allowance_per_day=150.0)
+    vs_ov = im.build_reimbursement_summary(vsrcs, vfiles, v_ov)
+    check("V6 可手动指定天数与补助标准（3 天 × 150 = 450）",
+          vs_ov.trip_days == 3 and str(vs_ov.allowance_total) == "450.00"
+          and str(vs_ov.grand_total) == "3937.67",
+          "天数=%s 补助=%s 总额=%s" % (
+              vs_ov.trip_days, vs_ov.allowance_total, vs_ov.grand_total))
+
+    v2dir = vroot / "20261227-20261231 文件夹兜底"
+    v2dir.mkdir(parents=True, exist_ok=True)
+    _d = fitz.open()
+    _p = _d.new_page(width=595, height=397)
+    _p.insert_text((30, 60), "电子发票（铁路电子客票）", fontsize=16, fontname="china-s")
+    _p.insert_text((25, 47), "发票号码:26119110010012887829", fontsize=10, fontname="china-s")
+    _p.insert_text((25, 175), "票价:￥208.00", fontsize=12, fontname="china-s")
+    _d.save(str(v2dir / "高铁票.pdf"))
+    _d.close()
+    v2files = im.sort_paths(im.list_sources(v2dir), im.SORT_NATURAL)
+    v2opts = im.Options(scan_output=False, input_folder=v2dir)
+    v2s = im.build_reimbursement_summary(
+        [im.analyze_source(f, v2opts) for f in v2files], v2files, v2opts)
+    check("V7 没有审批单时用文件夹名日期范围兜底（12-27 至 12-31 共 5 天）",
+          v2s.trip_days == 5 and "文件夹名" in v2s.trip_source
+          and str(v2s.grand_total) == "1208.00",
+          "天数=%s 来源=%s 总额=%s" % (v2s.trip_days, v2s.trip_source, v2s.grand_total))
+
+    _orig_ocr = im._ocr_page_texts
+    try:
+        def _fake_ocr(page, psms=("4",)):
+            if "11" in psms:
+                return ["电子发票\n发票号码: 26442000008771972536\n¥ 805.70\n¥ 48.34\nGps) ¥ 854.04\n"]
+            if "6" in psms:
+                return ["电子发票（增值税专用发票）\n发票号码: 26442000008771972536\n"
+                        "开票日期: 2026年07月31日\n合计 ¥805.70 ¥48.34\n"]
+            return [""]
+        im._ocr_page_texts = _fake_ocr
+        parsed_ocr, _raw = im._ocr_invoice(None, "酒店.pdf")
+    finally:
+        im._ocr_page_texts = _orig_ocr
+    check("V8 扫描发票多 psm 合并：取真实合计 854.04（不取不含税 805.70）并保留发票号",
+          parsed_ocr is not None and parsed_ocr[1] == "26442000008771972536"
+          and parsed_ocr[2] == Decimal("854.04"),
+          "OCR=%s" % (parsed_ocr,))
 
     # ================= 用例 R：其他材料内部同类型归拢 =================
     print()

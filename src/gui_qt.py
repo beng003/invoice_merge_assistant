@@ -40,6 +40,7 @@ try:
         QCheckBox,
         QComboBox,
         QDialog,
+        QDoubleSpinBox,
         QFileDialog,
         QFrame,
         QGridLayout,
@@ -172,6 +173,14 @@ QLabel#cardTitle { font-size: 14px; font-weight: 600; }
 QLabel#hint      { font-size: 12px; color: %(TEXT_DIM)s; }
 QLabel#field     { font-size: 13px; color: %(TEXT_DIM)s; }
 QLabel#status    { font-size: 12px; color: %(TEXT_DIM)s; }
+QLabel#summary {
+    font-size: 13px;
+    color: %(TEXT)s;
+    background: %(SURFACE_ALT)s;
+    border: 1px solid %(BORDER)s;
+    border-radius: 8px;
+    padding: 9px 11px;
+}
 
 QFrame#card {
     background: %(SURFACE)s;
@@ -607,6 +616,7 @@ class MainWindow(QWidget):
 
         self.files: List[Path] = []
         self.infos: dict = {}
+        self.base_dir: Optional[Path] = None
         self.last_report: Optional[core.MergeReport] = None
         self.analyzer: Optional[AnalyzeWorker] = None
         self.worker: Optional[MergeWorker] = None
@@ -848,10 +858,39 @@ class MainWindow(QWidget):
         out_row.addWidget(self._mkbtn("另存为", "folder-open", slot=self.pick_output))
         outer.addLayout(out_row)
 
+        money_row = QHBoxLayout()
+        money_row.setSpacing(10)
+        money_row.addWidget(field_label("报销汇总"))
+        self.chk_summary = QCheckBox("识别发票并统计")
+        self.chk_summary.setChecked(True)
+        money_row.addWidget(self.chk_summary)
+        money_row.addSpacing(8)
+        money_row.addWidget(QLabel("补助标准"))
+        self.spin_allowance = QDoubleSpinBox()
+        self.spin_allowance.setRange(0.0, 9999.99)
+        self.spin_allowance.setDecimals(2)
+        self.spin_allowance.setSingleStep(10.0)
+        self.spin_allowance.setValue(core.DEFAULT_ALLOWANCE_PER_DAY)
+        self.spin_allowance.setSuffix(" 元/天")
+        self.spin_allowance.setMinimumWidth(118)
+        money_row.addWidget(self.spin_allowance)
+        money_row.addSpacing(8)
+        money_row.addWidget(QLabel("出差天数"))
+        self.spin_trip_days = QSpinBox()
+        self.spin_trip_days.setRange(0, 366)
+        self.spin_trip_days.setValue(0)
+        self.spin_trip_days.setSpecialValueText("自动")
+        self.spin_trip_days.setSuffix(" 天")
+        self.spin_trip_days.setMinimumWidth(90)
+        money_row.addWidget(self.spin_trip_days)
+        money_row.addStretch(1)
+        outer.addLayout(money_row)
+
         hint = QLabel(
             "整理顺序：酒店发票 → 差旅费报销单 → 火车 / 飞机票据 → 其他材料 → 票据粘贴单封面\n"
             "拼版：酒店发票每张一页、同页双份；机票 / 火车票两张一页；其他材料三张一转一页，带间画裁切虚线便于裁剪\n"
-            "图片按「其他材料」处理（三张一转、可拼版）")
+            "图片按「其他材料」处理（三张一转、可拼版）\n"
+            "报销汇总：补助默认 200 元/天（伙食 + 市内交通）；出差天数自动取出差审批单，其次文件夹日期")
         hint.setObjectName("hint")
         outer.addWidget(hint)
         return frame
@@ -884,6 +923,11 @@ class MainWindow(QWidget):
 
     def _build_log(self) -> QWidget:
         frame, outer = make_card("日志")
+        self.summary_label = QLabel("合并完成后在这里显示发票金额与报销总额")
+        self.summary_label.setObjectName("summary")
+        self.summary_label.setWordWrap(True)
+        self.summary_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        outer.addWidget(self.summary_label)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setAcceptDrops(False)     # 拖放统一交给主窗口处理
@@ -993,6 +1037,7 @@ class MainWindow(QWidget):
     def _set_files(self, paths: Sequence[Path], base_dir: Optional[Path] = None) -> None:
         self.files = list(paths)
         self.infos = {}
+        self.base_dir = base_dir
         self.last_report = None
         self.btn_reveal.setEnabled(False)
         self.btn_print.setEnabled(False)
@@ -1088,6 +1133,7 @@ class MainWindow(QWidget):
     def clear_files(self) -> None:
         self.files = []
         self.infos = {}
+        self.base_dir = None
         self.last_report = None
         self._sync_output_path(None)
         self._refresh_table()
@@ -1096,6 +1142,7 @@ class MainWindow(QWidget):
         self.status_label.setText("就绪")
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
+        self.summary_label.setText("合并完成后在这里显示发票金额与报销总额")
 
     def remove_selected(self) -> None:
         rows = self.selected_rows()
@@ -1202,6 +1249,10 @@ class MainWindow(QWidget):
             organize=self.chk_organize.isChecked(),
             band_merge=self.chk_band.isChecked(),
             scan_output=self.chk_scan.isChecked(),
+            summarize=self.chk_summary.isChecked(),
+            allowance_per_day=float(self.spin_allowance.value()),
+            trip_days=int(self.spin_trip_days.value()),
+            input_folder=self.base_dir,
         )
 
     # ---------- 合并 ----------
@@ -1217,6 +1268,8 @@ class MainWindow(QWidget):
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
         self.status_label.setText("正在合并…")
+        self.summary_label.setText("正在识别发票金额与报销总额…" if self.chk_summary.isChecked()
+                                   else "未统计报销金额")
         self._set_running(True)
 
         self.worker = MergeWorker(self.files, self._options(), self)
@@ -1247,9 +1300,18 @@ class MainWindow(QWidget):
             self.btn_print.setEnabled(True)
             self.log.appendPlainText(
                 "完成：%d 页 → %s" % (report.written_pages, report.output.name))
+            if report.reimbursement is not None:
+                text = "\n".join(core.summary_console_lines(report.reimbursement)).strip()
+                self.summary_label.setText(text)
+                for line in core.summary_console_lines(report.reimbursement):
+                    if line.strip():
+                        self.log.appendPlainText(line)
+            else:
+                self.summary_label.setText("未统计报销金额（已关闭「识别发票并统计」）")
         else:
             self.status_label.setText("失败")
             self.log.appendPlainText("失败：%s" % report.error)
+            self.summary_label.setText("合并失败，未生成报销汇总")
             QMessageBox.critical(self, "合并失败", report.error or "未知错误")
 
     def _on_failed(self, message: str) -> None:
